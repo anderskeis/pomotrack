@@ -34,7 +34,7 @@ FROM python:3.15-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15e
 # Patch Alpine packages and remove unused base pip/setuptools so no packaging
 # tool CVEs ship in the runtime image.
 RUN apk upgrade --no-cache && \
-    python -m pip uninstall -y setuptools pip || true && \
+    python -m pip uninstall -y setuptools pip && \
     addgroup -g 1000 -S pomotrack && \
     adduser -u 1000 -S -G pomotrack -h /home/pomotrack -s /sbin/nologin pomotrack && \
     mkdir -p /app /data && \
