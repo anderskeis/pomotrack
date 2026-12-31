@@ -5,14 +5,24 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Weekly rebuild so Alpine security fixes ship in GHCR without a code change.
+  schedule:
+    - cron: "20 4 * * 1"
+  workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   frontend:
     name: Frontend
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: frontend
@@ -35,6 +45,9 @@ jobs:
   backend:
     name: Backend
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: backend
@@ -54,10 +67,96 @@ jobs:
         name: Unit tests
 
   docker:
-    name: Docker Build
+    name: Docker Build & Trivy Scan
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
     steps:
       - uses: actions/checkout@v7
 
-      - name: Build Docker image
-        run: docker build -t pomotrack:ci .
+      - name: Build Docker image (--no-cache)
+        run: docker build --no-cache -t pomotrack:ci .
+
+      - name: Scan built image with socketless Trivy (fail on fixable MED/HIGH/CRIT)
+        run: |
+          set -eu
+          docker save pomotrack:ci -o /tmp/image.tar
+          chmod 644 /tmp/image.tar
+          docker run --rm \
+            --user 65534:65534 \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -v /tmp/image.tar:/image.tar:ro \
+            -v /tmp \
+            aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            image --input=/image.tar \
+            --scanners=vuln \
+            --severity=MEDIUM,HIGH,CRITICAL \
+            --ignore-unfixed \
+            --exit-code=1 \
+            --cache-dir=/tmp/trivy \
+            --disable-telemetry
+          rm -f /tmp/image.tar
+
+  publish:
+    name: Publish GHCR Image
+    needs: [frontend, backend, docker]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build Docker image (--no-cache)
+        run: |
+          set -eu
+          repo_lc="${GITHUB_REPOSITORY,,}"
+          docker build --no-cache \
+            -t "ghcr.io/${repo_lc}:latest" \
+            -t "ghcr.io/${repo_lc}:sha-${GITHUB_SHA::7}" \
+            .
+
+      - name: Scan built image with socketless Trivy before push
+        run: |
+          set -eu
+          repo_lc="${GITHUB_REPOSITORY,,}"
+          img="ghcr.io/${repo_lc}:sha-${GITHUB_SHA::7}"
+          docker save "${img}" -o /tmp/image.tar
+          chmod 644 /tmp/image.tar
+          docker run --rm \
+            --user 65534:65534 \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -v /tmp/image.tar:/image.tar:ro \
+            -v /tmp \
+            aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            image --input=/image.tar \
+            --scanners=vuln \
+            --severity=MEDIUM,HIGH,CRITICAL \
+            --ignore-unfixed \
+            --exit-code=1 \
+            --cache-dir=/tmp/trivy \
+            --disable-telemetry
+          rm -f /tmp/image.tar
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push scanned image to GHCR
+        run: |
+          set -eu
+          repo_lc="${GITHUB_REPOSITORY,,}"
+          docker push "ghcr.io/${repo_lc}:sha-${GITHUB_SHA::7}"
+          docker push "ghcr.io/${repo_lc}:latest"

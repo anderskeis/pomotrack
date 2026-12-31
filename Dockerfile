@@ -1,55 +1,62 @@
 # ---- Stage 1: Build Frontend ----
-FROM node:26-alpine AS frontend-builder
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS frontend-builder
+
+RUN apk upgrade --no-cache
 
 WORKDIR /app/frontend
 
-# Copy package files
-COPY frontend/package*.json ./
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
 
-# Install dependencies
-RUN npm ci
-
-# Copy frontend source
 COPY frontend/ ./
-
-# Build frontend
 RUN npm run build
 
-# ---- Stage 2: Python Runtime ----
-FROM python:3.15-slim AS runtime
+# ---- Stage 2: Build Backend Virtualenv ----
+FROM python:3.15-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b AS backend-builder
+
+# hadolint ignore=DL3018
+RUN apk upgrade --no-cache && \
+    apk add --no-cache build-base libffi-dev
 
 WORKDIR /app
 
-# Install uv for fast dependency management
-COPY --from=ghcr.io/astral-sh/uv:0.13.6 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.6@sha256:af22a52f5eafef3d78e551599d405c02df61919d18028f0cea8eda93bc9986d0 /uv /usr/local/bin/uv
 
-# Copy dependency manifest and lockfile for reproducible installs
 COPY backend/pyproject.toml backend/uv.lock ./
-
-# Install locked dependencies (cached layer)
 RUN uv sync --frozen --no-dev --no-install-project
 
-# Copy backend code and install the project itself
 COPY backend/app ./app
 RUN uv sync --frozen --no-dev
 
-# Copy built frontend to static directory
-COPY --from=frontend-builder /app/frontend/dist ./static
+# ---- Stage 3: Minimal Hardened Python Runtime ----
+FROM python:3.15-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b AS runtime
 
-# Create non-root user for security and writable /data directory
-RUN useradd --create-home --shell /bin/bash --uid 1000 pomotrack && \
-    mkdir -p /data && \
-    chown -R pomotrack:pomotrack /app /data
+# Patch Alpine packages and remove unused base pip/setuptools so no packaging
+# tool CVEs ship in the runtime image.
+RUN apk upgrade --no-cache && \
+    python -m pip uninstall -y setuptools pip || true && \
+    addgroup -g 1000 -S pomotrack && \
+    adduser -u 1000 -S -G pomotrack -h /home/pomotrack -s /sbin/nologin pomotrack && \
+    mkdir -p /app /data && \
+    chown -R 1000:1000 /app /data
 
-# Switch to non-root user
-USER pomotrack
+LABEL org.opencontainers.image.source="https://github.com/anderskeis/pomotrack" \
+      dk.merloch.app="pomotrack"
 
-# Expose port
+WORKDIR /app
+
+COPY --from=backend-builder --chown=1000:1000 /app/.venv ./.venv
+COPY --from=backend-builder --chown=1000:1000 /app/app ./app
+COPY --from=frontend-builder --chown=1000:1000 /app/frontend/dist ./static
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+USER 1000:1000
+
 EXPOSE 7070
 
-# Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:7070/api/health')" || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7070/api/health', timeout=4)"]
 
-# Run with uvicorn from the locked virtualenv
 CMD [".venv/bin/uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "7070"]
