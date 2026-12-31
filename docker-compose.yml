@@ -1,5 +1,6 @@
 services:
   pomotrack:
+    image: ${IMAGE_NAME:-ghcr.io/anderskeis/pomotrack}:${TAG:-latest}
     build:
       context: .
       dockerfile: Dockerfile
@@ -9,6 +10,7 @@ services:
       # Alternative port in case 7070 is blocked on Windows
       - "0.0.0.0:8080:7070"
     restart: unless-stopped
+    init: true
     environment:
       - TZ=UTC
       # Add extra CORS origins for LAN access (comma-separated)
@@ -18,15 +20,25 @@ services:
     # Security: Read-only root filesystem with writable /data volume
     read_only: true
     tmpfs:
-      - /tmp:noexec,nosuid,size=64m
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,uid=1000,gid=1000
     # Security: Drop all capabilities and prevent privilege escalation
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    # Uncomment for development with live reload
-    # volumes:
-    #   - ./backend/app:/app/app:ro
+    pids_limit: 256
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7070/api/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
 
 volumes:
   pomotrack-data:
